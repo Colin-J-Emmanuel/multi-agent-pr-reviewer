@@ -19,7 +19,25 @@ from app.graph import compute_cost, review_graph
 from app.queue import REDIS_SETTINGS
 from app.render import render_comment
 
-MAX_RETRIES = 3
+# Retry policy for transient failures. A review gets at most MAX_ATTEMPTS
+# tries: after the 1st and 2nd failures it is re-queued (30s, then 2m), and
+# the 3rd failure is final. `failures` below is deliveries.retry_count, which
+# record_failure() increments once per failed attempt.
+MAX_ATTEMPTS = 3
+RETRY_BASE_SECONDS = 30
+RETRY_FACTOR = 4
+
+
+def retry_delay_seconds(failures: int) -> int:
+    """Delay before the next attempt, after `failures` failed attempts (>= 1)."""
+    return RETRY_BASE_SECONDS * RETRY_FACTOR ** (failures - 1)
+
+
+def next_action(kind: str, failures: int) -> str:
+    """'retry' or 'give_up' after a failure. Permanent failures never retry."""
+    if kind == "permanent" or failures >= MAX_ATTEMPTS:
+        return "give_up"
+    return "retry"
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("pr-reviewer.worker")
@@ -126,20 +144,18 @@ async def review_pr(ctx, job: dict):
         kind = classify_failure(e)
         attempts = await record_failure(delivery_id, str(e), kind)
 
-        if kind == "permanent":
-            logger.error("Permanent failure on %s#%s — not retrying: %s",
-                         repo, pr_number, e)
+        if next_action(kind, attempts) == "give_up":
+            if kind == "permanent":
+                logger.error("Permanent failure on %s#%s — not retrying: %s",
+                             repo, pr_number, e)
+            else:
+                logger.error("Giving up on %s#%s after %d attempts: %s",
+                             repo, pr_number, attempts, e)
             raise                                    # arq records it; no retry
 
-        if attempts >= MAX_RETRIES:
-            logger.error("Giving up on %s#%s after %d attempts: %s",
-                         repo, pr_number, attempts, e)
-            raise
-
-        delay = 30 * (4 ** (attempts - 1))            # 30s, 2m, 8m
-        # delay = 2 * (4 ** (attempts - 1))     # 2s, 8s, 32s (TEST ONLY)
-        logger.warning("Transient failure on %s#%s — retry %d in %ds",
-                       repo, pr_number, attempts, delay)
+        delay = retry_delay_seconds(attempts)
+        logger.warning("Transient failure on %s#%s (attempt %d/%d) — retrying in %ds",
+                       repo, pr_number, attempts, MAX_ATTEMPTS, delay)
         raise Retry(defer=delay)                      # arq re-queues the job
 
     return {"pr_number": pr_number, "high": len(high), "low": len(low)}
@@ -161,4 +177,4 @@ class WorkerSettings:
     redis_settings = REDIS_SETTINGS
     on_startup = startup          # open the pool once when the worker starts
     on_shutdown = shutdown        # close it cleanly on exit
-    max_tries = MAX_RETRIES + 1
+    max_tries = MAX_ATTEMPTS      # arq's cap matches ours; neither can outlive the other
